@@ -1,38 +1,48 @@
-import { getStore } from '@netlify/blobs';
-const STORE = 'photos-v1';
+// netlify/functions/photo.mjs
+function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
 
-async function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
-
-export default async (req) => {
+export default async function handler(req) {
   try {
+    const { blobs } = await import('@netlify/blobs');
+    const store = blobs.getStore({ name: 'uploads' });
+
     const url = new URL(req.url);
-    const prefix = '/.netlify/functions/photo/';
-    let key = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : '';
-    key = decodeURIComponent(key);
+    // path: /.netlify/functions/photo/<splat> or via redirect /p/<splat>
+    const key = decodeURIComponent(url.pathname.replace(/^.*\/photo\/?/, '').replace(/^.*\/p\/?/, '')) || url.searchParams.get('key');
+    if (!key) return new Response('Missing key', { status: 400 });
 
-    if (!key) return new Response('Not found', { status: 404 });
+    // Exponential backoff to reduce read-after-write 404s
+    let data = null, meta = null;
+    for (let i=0, delay=150; i<18; i++) {
+      data = await store.get(key, { type: 'stream' });
+      if (data) { meta = await store.getMetadata(key); break; }
+      await sleep(delay);
+      delay = Math.min(Math.floor(delay * 1.8), 2000);
+    }
+    if (!data) return new Response('Not found', { status: 404 });
 
-    const store = getStore(STORE);
+    const contentType = meta?.contentType || 'application/octet-stream';
+    const fname = key.split('/').pop();
 
-    // Try up to 5 times in case of propagation lag
-    for (let attempt=0; attempt<5; attempt++) {
-      const got = await store.getWithMetadata(key, { type: 'stream' });
-      if (got && got.body) {
-        const ct = got?.metadata?.contentType || 'application/octet-stream';
-        return new Response(got.body, {
-          status: 200,
-          headers: {
-            'Content-Type': ct,
-            'Cache-Control': 'public, max-age=31536000, immutable',
-            'Content-Disposition': `inline; filename="${key.split('/').pop()}"`,
-          },
-        });
-      }
-      await sleep(150);
+    if (req.method === 'HEAD') {
+      // Only headers for polling
+      return new Response(null, {
+        headers: {
+          'Content-Type': contentType,
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          'Content-Disposition': `inline; filename="${fname}"`
+        }
+      });
     }
 
-    return new Response('Not found', { status: 404 });
-  } catch (err) {
-    return new Response('Server error', { status: 500 });
+    return new Response(data, {
+      headers: {
+        'Content-Type': contentType,
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'Content-Disposition': `inline; filename="${fname}"`
+      }
+    });
+  } catch (e) {
+    return new Response('Error: ' + (e?.message || String(e)), { status: 500 });
   }
-};
+}
